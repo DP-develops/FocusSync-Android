@@ -4,7 +4,12 @@ import android.app.AppOpsManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -12,16 +17,31 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.provider.Settings
+import android.text.TextUtils
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
-import android.widget.*
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import okhttp3.*
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
@@ -40,18 +60,44 @@ class MainActivity : AppCompatActivity() {
     private var endTimeSec = 0.0
     private var startTimeSec = 0.0
     private var remainingSec = 1500
+    private var durationSec = 1500
     private var elapsedSec = 0
     private var currentRound = 1
     private var totalRounds = 4
     private var isFullscreen = false
+    private var activeTab = "Focus"
+    private var accentColor = Color.parseColor("#EF7C6D")
 
+    private var mediaPlayer: MediaPlayer? = null
+    private var isMusicPlaying = false
+
+    private lateinit var ivWallpaper: ImageView
+    private lateinit var topBar: LinearLayout
+    private lateinit var centerSection: LinearLayout
+    private lateinit var bottomNavBar: LinearLayout
     private lateinit var tvStatus: TextView
-    private lateinit var tvTask: TextView
     private lateinit var tvTimer: TextView
     private lateinit var tvPhase: TextView
-    private lateinit var btnPlay: Button
-    private lateinit var controlsBar: LinearLayout
-    private lateinit var topBar: LinearLayout
+    private lateinit var ringView: RingProgressView
+    private lateinit var btnPlay: FrameLayout
+    private lateinit var playIcon: TextView
+    private lateinit var navButtons: MutableMap<String, LinearLayout>
+
+    private val pickWallpaperLauncher =
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+            uri ?: return@registerForActivityResult
+            saveLocalMedia(uri, "local_bg.jpg")
+            applySavedWallpaper()
+        }
+
+    private val pickAudioLauncher =
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+            uri ?: return@registerForActivityResult
+            val outFile = saveLocalMedia(uri, "local_music.mp3")
+            if (outFile != null) {
+                playLocalAudio(outFile)
+            }
+        }
 
     private val tickRunnable = object : Runnable {
         override fun run() {
@@ -65,24 +111,75 @@ class MainActivity : AppCompatActivity() {
 
         val prefs = getSharedPreferences("focussync", Context.MODE_PRIVATE)
         serverIp = prefs.getString("server_ip", "192.168.1.200:8000") ?: "192.168.1.200:8000"
+        accentColor = prefs.getInt("accent_color", Color.parseColor("#EF7C6D"))
 
+        enableEdgeToEdge()
         buildUi()
+        applySavedWallpaper()
         connectWs()
         handler.post(tickRunnable)
     }
 
+    private fun enableEdgeToEdge() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+            window.statusBarColor = Color.TRANSPARENT
+            window.navigationBarColor = Color.TRANSPARENT
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+        }
+    }
+
     private fun buildUi() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0F1014"))
-            setPadding(40, 48, 40, 48)
-            gravity = Gravity.CENTER_HORIZONTAL
+        navButtons = mutableMapOf()
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#14100E"))
             setOnClickListener {
                 if (isFullscreen) toggleFullscreen()
             }
         }
 
-        // Top Bar
+        // Full-bleed wallpaper layer
+        ivWallpaper = ImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }
+        root.addView(ivWallpaper)
+
+        // Subtle warm-dark vignette so glass pills and white digits stay crisp
+        val scrim = View(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.parseColor("#7A1A120E"),
+                    Color.parseColor("#5914100E"),
+                    Color.parseColor("#B80D0B0A")
+                )
+            )
+        }
+        root.addView(scrim)
+
+        // Content stack
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setPadding(dp(18), dp(48), dp(18), dp(22))
+        }
+
+        // Top floating pill clusters (Settings + Theme on left, Music + Volume on right)
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -92,128 +189,508 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
+        val leftCluster = makeClusterPill().apply {
+            addView(makeClusterIconButton("⚙") { openSettingsSheet() })
+            addView(makeClusterDivider())
+            addView(makeClusterIconButton("✎") { openThemeSheet() })
+        }
+
         tvStatus = TextView(this).apply {
-            text = "● Connecting..."
-            setTextColor(Color.parseColor("#A1A1AA"))
-            textSize = 14f
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            text = "● Connecting"
+            setTextColor(Color.parseColor("#D4D4D8"))
+            textSize = 11f
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(8)
+                marginEnd = dp(8)
+            }
+            setOnClickListener { openIpDialog() }
         }
 
-        val btnFull = Button(this).apply {
-            text = "Fullscreen"
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#23252F"))
-            setOnClickListener { toggleFullscreen() }
+        val rightCluster = makeClusterPill().apply {
+            addView(makeClusterIconButton("♪") { toggleAudioPlaybackOrPick() })
+            addView(makeClusterDivider())
+            addView(makeClusterIconButton("🔊") { openVolumeDialog() })
         }
 
+        topBar.addView(leftCluster)
         topBar.addView(tvStatus)
-        topBar.addView(btnFull)
-        root.addView(topBar)
+        topBar.addView(rightCluster)
+        content.addView(topBar)
 
-        // Spacer
-        root.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(1, 0, 1f)
-        })
-
-        // Task Pill
-        tvTask = TextView(this).apply {
-            text = task
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            setPadding(36, 16, 36, 16)
-            setBackgroundColor(Color.parseColor("#1D1F28"))
+        // Center section
+        centerSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
         }
-        root.addView(tvTask)
 
-        // Big Timer
-        tvTimer = TextView(this).apply {
-            text = "25:00"
-            setTextColor(Color.WHITE)
-            textSize = 76f
-            gravity = Gravity.CENTER
-            setPadding(0, 32, 0, 8)
-            fontFeatureSettings = "tnum"
+        // Row 1: Chores | + Add task | + Add habit
+        val chipRow1 = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(24) }
         }
-        root.addView(tvTimer)
-
-        tvPhase = TextView(this).apply {
-            text = "Focus · 1/4"
-            setTextColor(Color.parseColor("#A1A1AA"))
-            textSize = 15f
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 40)
-        }
-        root.addView(tvPhase)
-
-        // Controls
-        controlsBar = LinearLayout(this).apply {
+        val chipRow1Inner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
+        chipRow1Inner.addView(makeActionChip("⌂  Chores") { showComingSoon("Chores") })
+        chipRow1Inner.addView(makeActionChip("+  Add task") { openTaskDialog() })
+        chipRow1Inner.addView(makeActionChip("+  Add habit") { showComingSoon("Habits") })
+        chipRow1.addView(chipRow1Inner)
+        centerSection.addView(chipRow1)
 
-        val btnReset = Button(this).apply {
-            text = "Reset"
+        // Row 2: Block apps
+        val blockChip = makeActionChip("✋  Block apps") { openBlockedAppsDialog() }.apply {
+            (layoutParams as LinearLayout.MarginLayoutParams).topMargin = dp(10)
+        }
+        centerSection.addView(blockChip)
+
+        // Ring Timer
+        val ringContainer = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(240), dp(240)).apply {
+                topMargin = dp(26)
+                bottomMargin = dp(22)
+            }
+        }
+        ringView = RingProgressView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setAccentColor(accentColor)
+        }
+        ringContainer.addView(ringView)
+
+        val ringTextStack = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+        tvTimer = TextView(this).apply {
+            text = "25:00"
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#23252F"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 52f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            fontFeatureSettings = "tnum"
+            gravity = Gravity.CENTER
+        }
+        tvPhase = TextView(this).apply {
+            text = "Focus · 1/4"
+            setTextColor(Color.parseColor("#E4E4E7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, 0)
+        }
+        ringTextStack.addView(tvTimer)
+        ringTextStack.addView(tvPhase)
+        ringContainer.addView(ringTextStack)
+        centerSection.addView(ringContainer)
+
+        // Transport pill: Reset | Coral Play/Pause | Skip
+        val transportPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(40).toFloat()
+                setColor(Color.parseColor("#B32B2421"))
+                setStroke(dp(1), Color.parseColor("#2EFFFFFF"))
+            }
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+
+        val btnReset = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(58), dp(58))
+            isClickable = true
+            isFocusable = true
+            background = circleRippleBg(Color.TRANSPARENT)
+            addView(TextView(this@MainActivity).apply {
+                text = "↺"
+                setTextColor(Color.parseColor("#E4E4E7"))
+                textSize = 22f
+                gravity = Gravity.CENTER
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            })
             setOnClickListener { sendAction("reset") }
         }
 
-        btnPlay = Button(this).apply {
-            text = "Start"
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#EF7C6D"))
-            setPadding(48, 24, 48, 24)
+        btnPlay = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(116), dp(66)).apply {
+                marginStart = dp(10)
+                marginEnd = dp(10)
+            }
+            isClickable = true
+            isFocusable = true
+            background = GradientDrawable().apply {
+                cornerRadius = dp(36).toFloat()
+                setColor(accentColor)
+            }
+            playIcon = TextView(this@MainActivity).apply {
+                text = "▶"
+                setTextColor(Color.WHITE)
+                textSize = 22f
+                gravity = Gravity.CENTER
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+            addView(playIcon)
             setOnClickListener {
                 sendAction(if (status == "running") "pause" else "start")
             }
         }
 
-        val btnSkip = Button(this).apply {
-            text = "Skip"
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#23252F"))
+        val btnSkip = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(58), dp(58))
+            isClickable = true
+            isFocusable = true
+            background = circleRippleBg(Color.TRANSPARENT)
+            addView(TextView(this@MainActivity).apply {
+                text = "⏭"
+                setTextColor(Color.parseColor("#E4E4E7"))
+                textSize = 20f
+                gravity = Gravity.CENTER
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            })
             setOnClickListener { sendAction("skip") }
         }
 
-        controlsBar.addView(btnReset)
-        controlsBar.addView(btnPlay)
-        controlsBar.addView(btnSkip)
-        root.addView(controlsBar)
+        transportPill.addView(btnReset)
+        transportPill.addView(btnPlay)
+        transportPill.addView(btnSkip)
+        centerSection.addView(transportPill)
 
-        // Bottom Utility Buttons
-        root.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(1, 0, 1f)
-        })
+        // Reset All pill
+        val resetAllChip = makeActionChip("↺  Reset All") { sendAction("reset_all") }.apply {
+            (layoutParams as LinearLayout.MarginLayoutParams).topMargin = dp(16)
+        }
+        centerSection.addView(resetAllChip)
 
-        val bottomRow = LinearLayout(this).apply {
+        content.addView(centerSection)
+
+        // Bottom 5-item navigation bar
+        bottomNavBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(70)
+            )
+            background = GradientDrawable().apply {
+                cornerRadius = dp(38).toFloat()
+                setColor(Color.parseColor("#CC262220"))
+                setStroke(dp(1), Color.parseColor("#24FFFFFF"))
+            }
+            setPadding(dp(8), dp(6), dp(8), dp(6))
         }
 
-        val btnBlockList = Button(this).apply {
-            text = "Blocked Apps"
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#1D1F28"))
-            setOnClickListener { openBlockedAppsDialog() }
+        val tabs = listOf(
+            "All" to "❖",
+            "Today" to "◫",
+            "Focus" to "⏱",
+            "Together" to "👥",
+            "Profile" to "◔"
+        )
+        tabs.forEach { (label, icon) ->
+            val tabView = makeNavTab(label, icon)
+            navButtons[label] = tabView
+            bottomNavBar.addView(tabView)
         }
+        updateNavSelection()
+        content.addView(bottomNavBar)
 
-        val btnIp = Button(this).apply {
-            text = "PC IP"
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#1D1F28"))
-            setOnClickListener { openIpDialog() }
-        }
-
-        bottomRow.addView(btnBlockList)
-        bottomRow.addView(btnIp)
-        root.addView(bottomRow)
-
+        root.addView(content)
         setContentView(root)
+    }
+
+    private fun makeClusterPill(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        background = GradientDrawable().apply {
+            cornerRadius = dp(24).toFloat()
+            setColor(Color.parseColor("#992B2421"))
+            setStroke(dp(1), Color.parseColor("#26FFFFFF"))
+        }
+        setPadding(dp(4), dp(2), dp(4), dp(2))
+    }
+
+    private fun makeClusterDivider(): View = View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(dp(1), dp(20))
+        setBackgroundColor(Color.parseColor("#2BFFFFFF"))
+    }
+
+    private fun makeClusterIconButton(symbol: String, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = symbol
+            setTextColor(Color.parseColor("#F4F4F5"))
+            textSize = 15f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(38))
+            setOnClickListener { onClick() }
+        }
+
+    private fun makeActionChip(label: String, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            setTextColor(Color.parseColor("#F4F4F5"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                cornerRadius = dp(24).toFloat()
+                setColor(Color.parseColor("#9E2B2421"))
+                setStroke(dp(1), Color.parseColor("#24FFFFFF"))
+            }
+            setPadding(dp(18), dp(11), dp(18), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dp(4)
+                marginEnd = dp(4)
+            }
+            setOnClickListener { onClick() }
+        }
+
+    private fun makeNavTab(label: String, icon: String): LinearLayout {
+        val isActive = label == activeTab
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            background = if (isActive) {
+                GradientDrawable().apply {
+                    cornerRadius = dp(32).toFloat()
+                    setColor(Color.parseColor("#38FFFFFF"))
+                }
+            } else null
+
+            val tvIcon = TextView(this@MainActivity).apply {
+                text = icon
+                setTextColor(if (isActive) Color.WHITE else Color.parseColor("#C7C2BE"))
+                textSize = 18f
+                gravity = Gravity.CENTER
+            }
+            val tvLabel = TextView(this@MainActivity).apply {
+                text = label
+                setTextColor(if (isActive) Color.WHITE else Color.parseColor("#C7C2BE"))
+                textSize = 11f
+                gravity = Gravity.CENTER
+                if (isActive) typeface = Typeface.DEFAULT_BOLD
+            }
+            addView(tvIcon)
+            addView(tvLabel)
+            setOnClickListener {
+                activeTab = label
+                updateNavSelection()
+                if (label != "Focus") {
+                    showComingSoon("$label tab")
+                }
+            }
+        }
+    }
+
+    private fun updateNavSelection() {
+        navButtons.forEach { (label, view) ->
+            val isActive = label == activeTab
+            view.background = if (isActive) {
+                GradientDrawable().apply {
+                    cornerRadius = dp(32).toFloat()
+                    setColor(Color.parseColor("#38FFFFFF"))
+                }
+            } else null
+            for (i in 0 until view.childCount) {
+                val child = view.getChildAt(i)
+                if (child is TextView) {
+                    child.setTextColor(if (isActive) Color.WHITE else Color.parseColor("#C7C2BE"))
+                }
+            }
+        }
+    }
+
+    private fun circleRippleBg(colorInt: Int): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(colorInt)
+    }
+
+    private fun openSettingsSheet() {
+        val options = arrayOf(
+            "Windows Hub IP ($serverIp)",
+            if (isFullscreen) "Exit Fullscreen" else "Enter Fullscreen",
+            "Mode: ${if (appMode == "pomodoro") "Switch to Stopwatch" else "Switch to Pomodoro"}"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("FocusSync Settings")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> openIpDialog()
+                    1 -> toggleFullscreen()
+                    2 -> sendAction(
+                        if (appMode == "pomodoro") """{"action":"set_mode","app_mode":"stopwatch"}"""
+                        else """{"action":"set_mode","app_mode":"pomodoro"}"""
+                    )
+                }
+            }
+            .show()
+    }
+
+    private fun openThemeSheet() {
+        val options = arrayOf(
+            "Pick Wallpaper from Phone",
+            "Use Default Sunset Gradient",
+            "Coral Accent (#EF7C6D)",
+            "Amber Accent (#E59A59)",
+            "Sky Accent (#6EA8FE)"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Wallpaper & Accent")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> pickWallpaperLauncher.launch("image/*")
+                    1 -> {
+                        File(filesDir, "local_bg.jpg").delete()
+                        applySavedWallpaper()
+                    }
+                    2 -> saveAccent(Color.parseColor("#EF7C6D"))
+                    3 -> saveAccent(Color.parseColor("#E59A59"))
+                    4 -> saveAccent(Color.parseColor("#6EA8FE"))
+                }
+            }
+            .show()
+    }
+
+    private fun saveAccent(colorInt: Int) {
+        accentColor = colorInt
+        getSharedPreferences("focussync", Context.MODE_PRIVATE)
+            .edit().putInt("accent_color", colorInt).apply()
+        ringView.setAccentColor(colorInt)
+        btnPlay.background = GradientDrawable().apply {
+            cornerRadius = dp(36).toFloat()
+            setColor(colorInt)
+        }
+    }
+
+    private fun toggleAudioPlaybackOrPick() {
+        val localFile = File(filesDir, "local_music.mp3")
+        if (localFile.exists()) {
+            if (isMusicPlaying) {
+                mediaPlayer?.pause()
+                isMusicPlaying = false
+                Toast.makeText(this, "Paused local audio", Toast.LENGTH_SHORT).show()
+            } else {
+                playLocalAudio(localFile)
+            }
+        } else {
+            pickAudioLauncher.launch("audio/*")
+        }
+    }
+
+    private fun playLocalAudio(file: File) {
+        try {
+            mediaPlayer?.release()
+            mediaPlayer = MediaPlayer().apply {
+                setDataSource(file.absolutePath)
+                isLooping = true
+                prepare()
+                start()
+            }
+            isMusicPlaying = true
+            Toast.makeText(this, "Playing focus audio", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {
+            Toast.makeText(this, "Unable to play audio file", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun openVolumeDialog() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val levels = (0..max).map { "$it / $max" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Media Volume")
+            .setItems(levels) { _, idx ->
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, idx, 0)
+            }
+            .setNeutralButton("Choose Audio File") { _, _ ->
+                pickAudioLauncher.launch("audio/*")
+            }
+            .show()
+    }
+
+    private fun saveLocalMedia(uri: Uri, filename: String): File? {
+        return try {
+            val dest = File(filesDir, filename)
+            contentResolver.openInputStream(uri)?.use { input ->
+                dest.outputStream().use { output -> input.copyTo(output) }
+            }
+            dest
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun applySavedWallpaper() {
+        val localBg = File(filesDir, "local_bg.jpg")
+        if (localBg.exists()) {
+            val bmp = BitmapFactory.decodeFile(localBg.absolutePath)
+            if (bmp != null) {
+                ivWallpaper.setImageBitmap(bmp)
+                return
+            }
+        }
+        val fallback = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(
+                Color.parseColor("#5C3A28"),
+                Color.parseColor("#3B241A"),
+                Color.parseColor("#181311")
+            )
+        )
+        ivWallpaper.setImageDrawable(fallback)
+    }
+
+    private fun openTaskDialog() {
+        val input = EditText(this).apply { setText(task) }
+        AlertDialog.Builder(this)
+            .setTitle("Focus Task")
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                val newTask = input.text.toString().trim().ifEmpty { "Focus Session" }
+                task = newTask
+                ws?.send(JSONObject().put("action", "set_task").put("task", newTask).toString())
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showComingSoon(feature: String) {
+        Toast.makeText(this, "$feature UI ready — connect backend next", Toast.LENGTH_SHORT).show()
     }
 
     private fun toggleFullscreen() {
         isFullscreen = !isFullscreen
-        topBar.visibility = if (isFullscreen) View.GONE else View.VISIBLE
+        val vis = if (isFullscreen) View.GONE else View.VISIBLE
+        topBar.visibility = vis
+        bottomNavBar.visibility = vis
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.insetsController?.let {
                 if (isFullscreen) {
@@ -232,7 +709,7 @@ class MainActivity : AppCompatActivity() {
         ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 runOnUiThread {
-                    tvStatus.text = "● Synced · $serverIp"
+                    tvStatus.text = "● Synced"
                     tvStatus.setTextColor(Color.parseColor("#4ADE80"))
                 }
             }
@@ -246,6 +723,7 @@ class MainActivity : AppCompatActivity() {
                         phase = obj.optString("phase", "focus")
                         task = obj.optString("task", "Focus Session")
                         remainingSec = obj.optInt("remaining_sec", 1500)
+                        durationSec = obj.optInt("duration_sec", 1500).coerceAtLeast(1)
                         elapsedSec = obj.optInt("elapsed_sec", 0)
                         endTimeSec = obj.optDouble("end_time", 0.0)
                         startTimeSec = obj.optDouble("start_time", 0.0)
@@ -253,8 +731,7 @@ class MainActivity : AppCompatActivity() {
                         totalRounds = obj.optInt("rounds", 4)
 
                         runOnUiThread {
-                            tvTask.text = task
-                            btnPlay.text = if (status == "running") "Pause" else "Start"
+                            playIcon.text = if (status == "running") "⏸" else "▶"
                             tvPhase.text = if (appMode == "stopwatch") "Stopwatch" else {
                                 val p = when (phase) {
                                     "short_break" -> "Short Break"
@@ -266,7 +743,8 @@ class MainActivity : AppCompatActivity() {
                             syncBlockerService()
                         }
                     }
-                } catch (_: Exception) {}
+                } catch (_: Exception) {
+                }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = scheduleReconnect()
@@ -276,15 +754,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun scheduleReconnect() {
         runOnUiThread {
-            tvStatus.text = "● Offline — retrying..."
+            tvStatus.text = "● Offline"
             tvStatus.setTextColor(Color.parseColor("#F87171"))
         }
         handler.postDelayed({ connectWs() }, 2000)
     }
 
-    private fun sendAction(action: String) {
-        val obj = JSONObject().put("action", action)
-        ws?.send(obj.toString())
+    private fun sendAction(rawOrAction: String) {
+        if (rawOrAction.trim().startsWith("{")) {
+            ws?.send(rawOrAction)
+        } else {
+            ws?.send(JSONObject().put("action", rawOrAction).toString())
+        }
     }
 
     private fun updateTimerText() {
@@ -297,6 +778,13 @@ class MainActivity : AppCompatActivity() {
         val m = sec / 60
         val s = sec % 60
         tvTimer.text = String.format("%02d:%02d", m, s)
+
+        val progress = if (appMode == "pomodoro") {
+            1f - (sec.toFloat() / durationSec.toFloat())
+        } else {
+            (sec % 60) / 60f
+        }
+        ringView.setProgress(progress)
     }
 
     private fun syncBlockerService() {
@@ -372,9 +860,13 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
     override fun onDestroy() {
         super.onDestroy()
         handler.removeCallbacks(tickRunnable)
         ws?.cancel()
+        mediaPlayer?.release()
+        mediaPlayer = null
     }
 }
